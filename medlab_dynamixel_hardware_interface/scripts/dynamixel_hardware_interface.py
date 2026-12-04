@@ -5,14 +5,16 @@ from rclpy.node import Node
 from rclpy.executors import SingleThreadedExecutor
 
 from sensor_msgs.msg import JointState
-from dynamixel_sdk import PortHandler, PacketHandler, GroupBulkRead
-from rclpy.executors import ExternalShutdownException
-from serial.serialutil import SerialException
+from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from std_srvs.srv import SetBool
 
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 
+from medlab_dynamixel_hardware_interface.utils.dxl_bus import (
+    SerialDxlBus,
+    XArmDxlBus,
+)
 from medlab_dynamixel_hardware_interface.utils.motor_models import (
     MotorModelDatabase,
     OPERATING_MODES,
@@ -23,13 +25,6 @@ import math
 import os
 import yaml
 import tempfile
-
-from dynamixel_sdk import (
-    PortHandler,
-    PacketHandler,
-    GroupBulkRead,
-    GroupBulkWrite,
-)
 
 class DynamixelHardwareInterface(Node):
 
@@ -45,6 +40,10 @@ class DynamixelHardwareInterface(Node):
         self.get_logger().info("Dynamixel hardware interface started")
     
     def loadParameters(self):
+        self.declare_parameter("transport", "serial")
+        self.declare_parameter("xarm_ns", "/arm_0/xarm7")
+        self.declare_parameter("use_503_port", True)
+        self.declare_parameter("rs485_timeout_ms", 200)
         self.declare_parameter("port", "/dev/ttyUSB0")
         self.declare_parameter("baudrate", 1000000)
         self.declare_parameter("feedback_rate", 50.0)
@@ -53,7 +52,11 @@ class DynamixelHardwareInterface(Node):
         self.declare_parameter("current_scales", [1.0])
         self.declare_parameter("operating_modes", ["position"])
         self.declare_parameter("zero_offsets_path", "")
-        
+
+        self.transport = str(self.get_parameter("transport").value)
+        self.xarm_ns = str(self.get_parameter("xarm_ns").value)
+        self.use_503_port = bool(self.get_parameter("use_503_port").value)
+        self.rs485_timeout_ms = int(self.get_parameter("rs485_timeout_ms").value)
         self.port_name = self.get_parameter("port").value
         self.baudrate = self.get_parameter("baudrate").value
         self.feedback_rate = float(self.get_parameter("feedback_rate").value)
@@ -86,6 +89,9 @@ class DynamixelHardwareInterface(Node):
             if mode not in OPERATING_MODES:
                 raise ValueError(f"Unsupported operating mode: {mode}")
         
+        if self.transport not in ("serial", "xarm_ros2"):
+            raise ValueError(f"Unsupported transport: {self.transport}")
+
         self.zero_offsets_path = os.path.expanduser(
             self.get_parameter("zero_offsets_path").value
         )
@@ -96,32 +102,33 @@ class DynamixelHardwareInterface(Node):
         ) / "models"
 
         self.database = MotorModelDatabase(models_dir)
-
-        self.port = PortHandler(self.port_name)
-        self.packet = PacketHandler(2.0)
-        self.bulk_read = None
-        self.bulk_write = None
         self.motors = []
+        self._latest_feedback = {}
 
+        if self.transport == "xarm_ros2":
+            self.bus = XArmDxlBus(
+                xarm_ns=self.xarm_ns,
+                baudrate=self.baudrate,
+                timeout_ms=self.rs485_timeout_ms,
+                use_503_port=self.use_503_port,
+            )
+        else:
+            self.bus = SerialDxlBus(
+                port_name=self.port_name,
+                baudrate=self.baudrate,
+            )
+
+        group_read_items = []
         try:
-            if not self.port.openPort():
-                raise RuntimeError(f"Cannot open {self.port_name}")
+            self.bus.open()
 
-            if not self.port.setBaudRate(self.baudrate):
-                raise RuntimeError(f"Cannot set baudrate {self.baudrate}")
-
-            self.bulk_read = GroupBulkRead(self.port, self.packet)
-            self.bulk_write = GroupBulkWrite(self.port, self.packet)
-            
             for name, dxl_id, current_scale, mode_name in zip(
                 self.motor_names,
                 self.motor_ids,
                 self.current_scales,
                 self.operating_modes,
             ):
-                model_number, result, error = self.packet.ping(self.port, dxl_id)
-                self.check_result(result, error)
-
+                model_number = self.bus.ping(dxl_id)
                 model = self.database.get_model(model_number)
 
                 self.configure_operating_mode(dxl_id, model, mode_name)
@@ -140,11 +147,7 @@ class DynamixelHardwareInterface(Node):
 
                 start = min(reg.address for reg in registers)
                 end = max(reg.address + reg.size for reg in registers)
-
-                if not self.bulk_read.addParam(dxl_id, start, end - start):
-                    raise RuntimeError(
-                        f"Cannot register motor {dxl_id} for bulk reading"
-                    )
+                group_read_items.append((dxl_id, start, end - start))
 
                 self.motors.append({
                     "name": name,
@@ -153,11 +156,14 @@ class DynamixelHardwareInterface(Node):
                     "mode": mode_name,
                     "current_scale": float(current_scale),
                     "effort_register": effort_register,
+                    "read_start": start,
                 })
 
                 self.get_logger().info(
                     f"Connected {name}: ID={dxl_id}, model={model.model_file.stem}"
                 )
+
+            self.bus.configure_group_read(group_read_items)
 
         except Exception:
             self.close_bus()
@@ -272,22 +278,9 @@ class DynamixelHardwareInterface(Node):
             commands.append((motor["id"], reg.address, reg.size, data))
 
         try:
-            self.bulk_write.clearParam()
-
-            for dxl_id, address, size, data in commands:
-                if not self.bulk_write.addParam(dxl_id, address, size, data):
-                    raise RuntimeError(
-                        f"Failed to add motor {dxl_id} to bulk write"
-                    )
-
-            result = self.bulk_write.txPacket()
-            self.check_result(result)
-
+            self.bus.group_write(commands)
         except Exception as exc:
             self.get_logger().error(f"Position command failed: {exc}")
-
-        finally:
-            self.bulk_write.clearParam()
             
         # self.commanded_positions.update(zip(msg.name, msg.position))
 
@@ -334,14 +327,11 @@ class DynamixelHardwareInterface(Node):
             reg = motor["model"].get_register("Torque Enable")
 
             try:
-                result, error = self.packet.write1ByteTxRx(
-                    self.port,
+                self.bus.write_bytes(
                     motor["id"],
                     reg.address,
-                    1 if request.enable else 0
+                    [1 if request.enable else 0],
                 )
-                self.check_result(result, error)
-
                 succeeded.append(name)
 
             except Exception as exc:
@@ -382,10 +372,8 @@ class DynamixelHardwareInterface(Node):
             # Read current absolute motor position
             reg = motor["model"].get_register("Present Position")
 
-            raw, result, error = self.packet.read4ByteTxRx(
-                self.port, motor["id"], reg.address
-            )
-            self.check_result(result, error)
+            raw_bytes = self.bus.read_bytes(motor["id"], reg.address, reg.size)
+            raw = int.from_bytes(raw_bytes, "little", signed=False)
 
             raw = self.signed(raw, reg.size * 8)
             position = motor["model"].convert("Present Position", raw)
@@ -437,10 +425,11 @@ class DynamixelHardwareInterface(Node):
 
         requested_mode = OPERATING_MODES[mode_name]
 
-        current_mode, result, error = self.packet.read1ByteTxRx(
-            self.port, dxl_id, mode_reg.address
+        current_mode = int.from_bytes(
+            self.bus.read_bytes(dxl_id, mode_reg.address, mode_reg.size),
+            "little",
+            signed=False,
         )
-        self.check_result(result, error)
 
         if current_mode == requested_mode:
             self.get_logger().info(
@@ -454,20 +443,14 @@ class DynamixelHardwareInterface(Node):
         )
 
         # Torque must be disabled before changing operating mode.
-        result, error = self.packet.write1ByteTxRx(
-            self.port, dxl_id, torque_reg.address, 0
-        )
-        self.check_result(result, error)
+        self.bus.write_bytes(dxl_id, torque_reg.address, [0])
+        self.bus.write_bytes(dxl_id, mode_reg.address, [requested_mode])
 
-        result, error = self.packet.write1ByteTxRx(
-            self.port, dxl_id, mode_reg.address, requested_mode
+        actual_mode = int.from_bytes(
+            self.bus.read_bytes(dxl_id, mode_reg.address, mode_reg.size),
+            "little",
+            signed=False,
         )
-        self.check_result(result, error)
-
-        actual_mode, result, error = self.packet.read1ByteTxRx(
-            self.port, dxl_id, mode_reg.address
-        )
-        self.check_result(result, error)
 
         if actual_mode != requested_mode:
             raise RuntimeError(
@@ -480,20 +463,18 @@ class DynamixelHardwareInterface(Node):
             "torque remains disabled"
         )
 
-    def check_result(self, result, error=0):
-        if result != 0:
-            raise RuntimeError(self.packet.getTxRxResult(result))
-        if error != 0:
-            raise RuntimeError(self.packet.getRxPacketError(error))
-
     def read_register(self, motor, name):
         reg = motor["model"].get_register(name)
         dxl_id = motor["id"]
-
-        if not self.bulk_read.isAvailable(dxl_id, reg.address, reg.size):
+        payload = self._latest_feedback.get(dxl_id)
+        if payload is None:
             raise RuntimeError(f"{motor['name']}: {name} unavailable")
 
-        return self.bulk_read.getData(dxl_id, reg.address, reg.size)
+        offset = reg.address - motor["read_start"]
+        if offset < 0 or offset + reg.size > len(payload):
+            raise RuntimeError(f"{motor['name']}: {name} out of range")
+
+        return int.from_bytes(payload[offset : offset + reg.size], "little", signed=False)
     
     def loadZeroOffsets(self):
         self.zero_offsets = {name: 0.0 for name in self.motor_names}
@@ -557,20 +538,21 @@ class DynamixelHardwareInterface(Node):
 
     def read_feedback(self):
         try:
-            result = self.bulk_read.txRxPacket()
-            self.check_result(result)
+            frames = self.bus.group_read()
+            self._latest_feedback.update(frames)
 
             msg = JointState()
             msg.header.stamp = self.get_clock().now().to_msg()
 
             for motor in self.motors:
+                if motor["id"] not in self._latest_feedback:
+                    continue
                 model = motor["model"]
 
                 raw_position = self.read_register(motor, "Present Position")
                 raw_velocity = self.read_register(motor, "Present Velocity")
                 raw_effort = self.read_register(motor, motor["effort_register"])
 
-                raw_position = self.read_register(motor, "Present Position")
                 position_reg = model.get_register("Present Position")
 
                 raw_position = self.signed(
@@ -602,36 +584,20 @@ class DynamixelHardwareInterface(Node):
 
     def close_bus(self):
         # Disable torque on all connected motors
-        if hasattr(self, "port") and self.port.is_open:
+        if getattr(self, "bus", None) is not None:
             for motor in self.motors:
                 try:
                     reg = motor["model"].get_register("Torque Enable")
-
-                    result, error = self.packet.write1ByteTxRx(
-                        self.port,
-                        motor["id"],
-                        reg.address,
-                        0
-                    )
-                    self.check_result(result, error)
-
+                    self.bus.write_bytes(motor["id"], reg.address, [0])
                     self.get_logger().info(
                         f"Torque disabled: {motor['name']}"
                     )
-
                 except Exception as exc:
                     self.get_logger().error(
                         f"Failed to disable torque on {motor['name']}: {exc}"
                     )
-        if self.bulk_read is not None:
-            self.bulk_read.clearParam()
-            self.bulk_read = None
-        if getattr(self, "bulk_write", None) is not None:
-            self.bulk_write.clearParam()
-            self.bulk_write = None
-            
-        if hasattr(self, "port") and self.port.is_open:
-            self.port.closePort()
+            self.bus.close()
+            self.bus = None
 
     def destroy_node(self):
         self.close_bus()
@@ -641,7 +607,7 @@ class DynamixelHardwareInterface(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = None
-    executor = SingleThreadedExecutor()
+    executor = MultiThreadedExecutor()
 
     try:
         node = DynamixelHardwareInterface()

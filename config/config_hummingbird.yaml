@@ -1,0 +1,27 @@
+/**/dynamixels:
+  ros__parameters:
+    transport: xarm_ros2
+    baudrate: 115200
+    feedback_rate: 20.0
+    use_503_port: true
+    rs485_timeout_ms: 200
+
+    motor_names:
+      - rail_insertion
+      - wrist_bending
+      - wrist_roll
+      - grasper_actuation
+      - grasper_roll
+      - lumen_actuation
+
+    motor_ids: [1, 2, 3, 4, 5, 6]
+
+    operating_modes:
+      - extended_position
+      - extended_position
+      - extended_position
+      - extended_position
+      - extended_position
+      - extended_position
+
+    current_scales: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
