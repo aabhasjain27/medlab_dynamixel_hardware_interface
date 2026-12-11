@@ -6,13 +6,14 @@
     use_503_port: true
     rs485_timeout_ms: 200
 
+    # Order matches motor_ids: 1 rail, 2 lumen, 3 grasper, 4 tip roll, 5 wrist pitch, 6 wrist roll
     motor_names:
       - rail_insertion
+      - lumen_actuation
+      - grasper_actuation
+      - tip_roll
       - wrist_bending
       - wrist_roll
-      - grasper_actuation
-      - grasper_roll
-      - lumen_actuation
 
     motor_ids: [1, 2, 3, 4, 5, 6]
 
