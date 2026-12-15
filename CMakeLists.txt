@@ -13,6 +13,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "srv/SetMotorOperatingMode.srv"
   "srv/SetMotorTorqueEnable.srv"
   "srv/SetMotorZero.srv"
 )

@@ -31,6 +31,7 @@ class MotorModel:
         self.model_file = Path(model_file)
         self.registers = {}
         self.units = {}
+        self.type_info = {}
         self._load()
 
     def _load(self):
@@ -51,7 +52,13 @@ class MotorModel:
                 fields = line.split("\t")
                 # print(f"Parsing model row: {fields}", flush=True)
 
-                if section == "control table":
+                if section == "type info":
+                    if fields[0] == "name":
+                        continue
+                    if len(fields) >= 2:
+                        self.type_info[fields[0].strip()] = fields[1].strip()
+
+                elif section == "control table":
                     if fields[0] == "Address":
                         continue
 

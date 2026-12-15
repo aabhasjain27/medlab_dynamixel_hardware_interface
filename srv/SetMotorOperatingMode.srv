@@ -1,0 +1,6 @@
+string[] names
+string[] modes
+bool reenable_torque
+---
+bool success
+string message

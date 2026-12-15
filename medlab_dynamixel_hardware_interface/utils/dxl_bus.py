@@ -1,5 +1,6 @@
 """Transport abstractions for Dynamixel Protocol 2.0 (USB-serial and xArm RS-485)."""
 
+import logging
 import threading
 from typing import Dict, List, Sequence, Tuple
 
@@ -27,6 +28,14 @@ def build_read_packet(dxl_id: int, address: int, read_len: int) -> List[int]:
         address & 0xFF, (address >> 8) & 0xFF,
         read_len & 0xFF, (read_len >> 8) & 0xFF,
     ]
+    crc_l, crc_h = dxl_crc16(packet)
+    packet.extend([crc_l, crc_h])
+    return packet
+
+
+def build_reboot_packet(dxl_id: int) -> List[int]:
+    """Build a Dynamixel Protocol 2.0 Reboot (0x08) instruction packet."""
+    packet = [0xFF, 0xFF, 0xFD, 0x00, dxl_id, 0x03, 0x00, 0x08]
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
     return packet
@@ -153,6 +162,11 @@ class SerialDxlBus:
             self._check_result(result, error)
             return int(model_number)
 
+    def reboot(self, dxl_id: int) -> None:
+        with self._lock:
+            result, error = self.packet.reboot(self.port, dxl_id)
+            self._check_result(result, error)
+
     def read_bytes(self, dxl_id: int, address: int, size: int) -> bytes:
         with self._lock:
             data, result, error = self.packet.readTxRx(self.port, dxl_id, address, size)
@@ -213,6 +227,8 @@ class SerialDxlBus:
 
 class XArmDxlBus:
     """Dynamixel Protocol 2.0 transport via xarm_ros2 transparent RS-485 services."""
+
+    RX_BUFFER_BYTES = 250   # see _send_raw
 
     ADDR_MODEL_NUMBER = 0
     ADDR_RETURN_DELAY = 9
@@ -312,13 +328,20 @@ class XArmDxlBus:
         req = self._GetSetModbusData.Request()
         req.modbus_data = packet
         req.modbus_length = len(packet)
-        req.ret_length = ret_len
+        # The xArm SDK sizes its receive buffer from ret_length but copies the whole RS-485
+        # reply (it passes an unbounded limit), so a reply longer than ret_length (stale or
+        # extra bytes after a missed ack) overflows the heap inside the xArm driver. Always
+        # ask for a large buffer; parse_status_packets ignores the trailing padding.
+        req.ret_length = max(ret_len, self.RX_BUFFER_BYTES)
         req.host_id = 9  # END RS-485
         req.is_transparent_transmission = True
         req.use_503_port = self.use_503_port
 
         res = self._call_service(self._cli_data, req)
         data = bytes(res.ret_data)
+        if any(data[ret_len:]):
+            logging.getLogger(__name__).warning(
+                "RS-485 reply longer than the expected %d bytes (extra bytes on the bus)", ret_len)
         if res.ret != 0:
             if allow_partial and res.ret == 23 and data:
                 return data
@@ -341,6 +364,11 @@ class XArmDxlBus:
                 self._send_raw(build_write_packet(dxl_id, self.ADDR_RETURN_DELAY, [0]), ret_len=11)
 
             return model_number
+
+    def reboot(self, dxl_id: int) -> None:
+        with self._lock:
+            # The reboot ack packet itself still carries the latched 0x80 bit before resetting.
+            self._send_raw(build_reboot_packet(dxl_id), ret_len=11)
 
     def read_bytes(self, dxl_id: int, address: int, size: int) -> bytes:
         with self._lock:
