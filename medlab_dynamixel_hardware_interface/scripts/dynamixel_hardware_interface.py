@@ -356,14 +356,16 @@ class DynamixelHardwareInterface(Node):
 
         return commands, written_raw_updates
 
-    def _flush_pending_writes(self):
+    def _pop_pending_write_commands(self):
         with self._cmd_lock:
             if not self._pending_commands:
-                return
+                return [], {}
             pending = dict(self._pending_commands)
             self._pending_commands.clear()
+        return self._build_dirty_write_commands(pending)
 
-        commands, written_raw_updates = self._build_dirty_write_commands(pending)
+    def _flush_pending_writes(self):
+        commands, written_raw_updates = self._pop_pending_write_commands()
         if not commands:
             return
 
@@ -375,17 +377,39 @@ class DynamixelHardwareInterface(Node):
 
     def _bus_loop(self):
         period = (1.0 / self.feedback_rate) if self.feedback_rate > 0 else 0.0
+        can_combine = hasattr(self.bus, "group_write_and_read")
         while not self._stop_event.is_set() and rclpy.ok():
             cycle_start = time.monotonic()
-            try:
-                self.read_feedback()
-            except Exception as exc:
+            if can_combine:
+                commands, written_raw_updates = self._pop_pending_write_commands()
+                if commands:
+                    try:
+                        frames = self.bus.group_write_and_read(commands)
+                        self._last_written_raw.update(written_raw_updates)
+                        self.read_feedback(frames=frames)
+                    except Exception as exc:
+                        if self._stop_event.is_set() or not rclpy.ok():
+                            break
+                        self.get_logger().error(f"Feedback/command cycle failed: {exc}")
+                else:
+                    try:
+                        self.read_feedback()
+                    except Exception as exc:
+                        if self._stop_event.is_set() or not rclpy.ok():
+                            break
+                        self.get_logger().error(f"Feedback read failed: {exc}")
+            else:
+                try:
+                    self.read_feedback()
+                except Exception as exc:
+                    if self._stop_event.is_set() or not rclpy.ok():
+                        break
+                    self.get_logger().error(f"Feedback read failed: {exc}")
                 if self._stop_event.is_set() or not rclpy.ok():
                     break
-                self.get_logger().error(f"Feedback read failed: {exc}")
+                self._flush_pending_writes()
             if self._stop_event.is_set() or not rclpy.ok():
                 break
-            self._flush_pending_writes()
             if period > 0.0:
                 remaining = period - (time.monotonic() - cycle_start)
                 if remaining > 0.0:
@@ -758,9 +782,10 @@ class DynamixelHardwareInterface(Node):
         sign = 1 << (bits - 1)
         return raw - (1 << bits) if raw & sign else raw
 
-    def read_feedback(self):
+    def read_feedback(self, frames=None):
         try:
-            frames = self.bus.group_read()
+            if frames is None:
+                frames = self.bus.group_read()
             self._latest_feedback.update(frames)
 
             msg = JointState()

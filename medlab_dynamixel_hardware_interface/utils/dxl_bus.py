@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 def dxl_crc16(data: Sequence[int]) -> Tuple[int, int]:
@@ -33,12 +33,14 @@ def build_read_packet(dxl_id: int, address: int, read_len: int) -> List[int]:
     return packet
 
 
+
 def build_reboot_packet(dxl_id: int) -> List[int]:
     """Build a Dynamixel Protocol 2.0 Reboot (0x08) instruction packet."""
     packet = [0xFF, 0xFF, 0xFD, 0x00, dxl_id, 0x03, 0x00, 0x08]
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
     return packet
+
 
 
 def build_write_packet(dxl_id: int, address: int, data: Sequence[int]) -> List[int]:
@@ -57,6 +59,7 @@ def build_write_packet(dxl_id: int, address: int, data: Sequence[int]) -> List[i
     return packet
 
 
+
 def build_sync_read_packet(ids: Sequence[int], address: int, size: int) -> List[int]:
     """Build a Dynamixel Protocol 2.0 Sync Read (0x82) instruction packet."""
     length = 7 + len(ids)
@@ -72,6 +75,7 @@ def build_sync_read_packet(ids: Sequence[int], address: int, size: int) -> List[
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
     return packet
+
 
 
 def build_bulk_read_packet(items: Sequence[Tuple[int, int, int]]) -> List[int]:
@@ -94,6 +98,30 @@ def build_bulk_read_packet(items: Sequence[Tuple[int, int, int]]) -> List[int]:
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
     return packet
+
+
+def build_bulk_write_packet(commands: Sequence[Tuple[int, int, int, Sequence[int]]]) -> List[int]:
+    """Build a Dynamixel Protocol 2.0 Bulk Write (0x93) packet for [(id, addr, size, data), ...]."""
+    params = []
+    for dxl_id, address, size, data in commands:
+        params.extend([
+            dxl_id,
+            address & 0xFF, (address >> 8) & 0xFF,
+            size & 0xFF, (size >> 8) & 0xFF,
+            *data,
+        ])
+    length = 1 + len(params) + 2
+    packet = [
+        0xFF, 0xFF, 0xFD, 0x00,
+        0xFE,
+        length & 0xFF, (length >> 8) & 0xFF,
+        0x93,
+        *params,
+    ]
+    crc_l, crc_h = dxl_crc16(packet)
+    packet.extend([crc_l, crc_h])
+    return packet
+
 
 
 def parse_status_packets(raw: Sequence[int]) -> Dict[int, bytes]:
@@ -240,11 +268,13 @@ class XArmDxlBus:
         baudrate: int,
         timeout_ms: int = 200,
         use_503_port: bool = True,
+        single_reads: Optional[bool] = None,
     ):
         self.xarm_ns = "/" + xarm_ns.strip("/") if xarm_ns.strip("/") else ""
         self.baudrate = int(baudrate)
         self.timeout_ms = int(timeout_ms)
         self.use_503_port = bool(use_503_port)
+        self.single_reads = (self.baudrate >= 1000000) if single_reads is None else bool(single_reads)
 
         self._lock = threading.Lock()
         self._client_node = None
@@ -260,6 +290,7 @@ class XArmDxlBus:
         self._group_items: List[Tuple[int, int, int]] = []
         self._group_packet: List[int] = []
         self._group_ret_len: int = 0
+        self._single_read_packets: List[Tuple[int, List[int], int]] = []
 
     def open(self) -> None:
         import rclpy
@@ -332,7 +363,7 @@ class XArmDxlBus:
         # reply (it passes an unbounded limit), so a reply longer than ret_length (stale or
         # extra bytes after a missed ack) overflows the heap inside the xArm driver. Always
         # ask for a large buffer; parse_status_packets ignores the trailing padding.
-        req.ret_length = max(ret_len, self.RX_BUFFER_BYTES)
+        req.ret_length = ret_len if self.single_reads else max(ret_len, self.RX_BUFFER_BYTES)
         req.host_id = 9  # END RS-485
         req.is_transparent_transmission = True
         req.use_503_port = self.use_503_port
@@ -391,7 +422,12 @@ class XArmDxlBus:
             if not self._group_items:
                 self._group_packet = []
                 self._group_ret_len = 0
+                self._single_read_packets = []
                 return
+            self._single_read_packets = [
+                (dxl_id, build_read_packet(dxl_id, addr, size), 11 + size)
+                for dxl_id, addr, size in self._group_items
+            ]
             first_addr, first_size = self._group_items[0][1], self._group_items[0][2]
             uniform = all(addr == first_addr and size == first_size for _, addr, size in self._group_items)
             if uniform:
@@ -401,14 +437,51 @@ class XArmDxlBus:
                 self._group_packet = build_bulk_read_packet(self._group_items)
             self._group_ret_len = sum(11 + size for _, _, size in self._group_items)
 
+    def _read_single_locked(self, packets: List[Tuple[int, List[int], int]]) -> Dict[int, bytes]:
+        frames: Dict[int, bytes] = {}
+        for dxl_id, pkt, ret_len in packets:
+            raw = self._send_raw(pkt, ret_len=ret_len)
+            parsed = parse_status_packets(raw)
+            if dxl_id not in parsed:
+                raise RuntimeError(f"Motor {dxl_id}: missing single-read reply")
+            frames[dxl_id] = parsed[dxl_id]
+        return frames
+
     def group_read(self) -> Dict[int, bytes]:
-        if not self._group_packet:
+        if not self._group_items:
             return {}
         with self._lock:
+            if self.single_reads:
+                return self._read_single_locked(self._single_read_packets)
             raw = self._send_raw(self._group_packet, ret_len=self._group_ret_len, allow_partial=True)
             frames = parse_status_packets(raw)
             if not frames:
                 raise RuntimeError("No valid motor frames in SyncRead/BulkRead response")
+            return frames
+
+    def group_write_and_read(self, commands: List[Tuple[int, int, int, List[int]]]) -> Dict[int, bytes]:
+        """Send BulkWrite concatenated with a read so the xArm receives reply bytes in one round-trip."""
+        if not commands:
+            return self.group_read()
+        if not self._group_items:
+            self.group_write(commands)
+            return {}
+        bw_pkt = build_bulk_write_packet(commands)
+        with self._lock:
+            if self.single_reads:
+                first_id, first_pkt, first_len = self._single_read_packets[0]
+                raw = self._send_raw(bw_pkt + first_pkt, ret_len=first_len)
+                parsed = parse_status_packets(raw)
+                if first_id not in parsed:
+                    raise RuntimeError(f"Motor {first_id}: missing BulkWrite+Read reply")
+                frames: Dict[int, bytes] = {first_id: parsed[first_id]}
+                if len(self._single_read_packets) > 1:
+                    frames.update(self._read_single_locked(self._single_read_packets[1:]))
+                return frames
+            raw = self._send_raw(bw_pkt + self._group_packet, ret_len=self._group_ret_len, allow_partial=True)
+            frames = parse_status_packets(raw)
+            if not frames:
+                raise RuntimeError("No valid motor frames in BulkWrite+GroupRead response")
             return frames
 
     def group_write(self, commands: List[Tuple[int, int, int, List[int]]]) -> None:
