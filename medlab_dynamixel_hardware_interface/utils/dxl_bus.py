@@ -277,6 +277,7 @@ class XArmDxlBus:
         self.single_reads = (self.baudrate >= 1000000) if single_reads is None else bool(single_reads)
 
         self._lock = threading.Lock()
+        self._context = None
         self._client_node = None
         self._executor = None
         self._spin_thread = None
@@ -291,6 +292,8 @@ class XArmDxlBus:
         self._group_packet: List[int] = []
         self._group_ret_len: int = 0
         self._single_read_packets: List[Tuple[int, List[int], int]] = []
+        self._rr_index: int = 0
+        self._priority_ids: List[int] = []
 
     def open(self) -> None:
         import rclpy
@@ -301,7 +304,11 @@ class XArmDxlBus:
         self._SetInt32 = SetInt32
         self._SetModbusTimeout = SetModbusTimeout
 
-        self._client_node = rclpy.create_node(f"_xarm_dxl_bus_{id(self)}")
+        self._context = rclpy.Context()
+        self._context.init()
+        self._client_node = rclpy.create_node(
+            f"_xarm_dxl_bus_{id(self)}", context=self._context
+        )
         self._cli_baud = self._client_node.create_client(
             SetInt32, f"{self.xarm_ns}/set_tgpio_modbus_baudrate"
         )
@@ -312,9 +319,9 @@ class XArmDxlBus:
             GetSetModbusData, f"{self.xarm_ns}/getset_tgpio_modbus_data"
         )
 
-        self._executor = SingleThreadedExecutor()
+        self._executor = SingleThreadedExecutor(context=self._context)
         self._executor.add_node(self._client_node)
-        self._spin_thread = threading.Thread(target=self._executor.spin, daemon=True)
+        self._spin_thread = threading.Thread(target=self._spin_executor, daemon=True)
         self._spin_thread.start()
 
         for name, cli in (
@@ -341,11 +348,18 @@ class XArmDxlBus:
         if res_t.ret != 0:
             raise RuntimeError(f"set_tgpio_modbus_timeout failed: ret={res_t.ret}")
 
-    def _call_service(self, client, req, timeout_sec: float = 2.0):
-        import rclpy
+    def _spin_executor(self) -> None:
+        from rclpy.executors import ExternalShutdownException
 
-        if not rclpy.ok():
-            raise RuntimeError("ROS 2 context is shutting down")
+        try:
+            if self._executor is not None:
+                self._executor.spin()
+        except ExternalShutdownException:
+            pass
+
+    def _call_service(self, client, req, timeout_sec: float = 2.0):
+        if self._context is None or not self._context.ok():
+            raise RuntimeError("xArm RS-485 context is shutting down")
         if not client.service_is_ready():
             raise RuntimeError("xArm RS-485 service is not available")
         done = threading.Event()
@@ -363,7 +377,7 @@ class XArmDxlBus:
         # reply (it passes an unbounded limit), so a reply longer than ret_length (stale or
         # extra bytes after a missed ack) overflows the heap inside the xArm driver. Always
         # ask for a large buffer; parse_status_packets ignores the trailing padding.
-        req.ret_length = ret_len if self.single_reads else max(ret_len, self.RX_BUFFER_BYTES)
+        req.ret_length = max(ret_len, self.RX_BUFFER_BYTES)
         req.host_id = 9  # END RS-485
         req.is_transparent_transmission = True
         req.use_503_port = self.use_503_port
@@ -419,6 +433,7 @@ class XArmDxlBus:
     def configure_group_read(self, items: List[Tuple[int, int, int]]) -> None:
         with self._lock:
             self._group_items = list(items)
+            self._rr_index = 0
             if not self._group_items:
                 self._group_packet = []
                 self._group_ret_len = 0
@@ -437,22 +452,51 @@ class XArmDxlBus:
                 self._group_packet = build_bulk_read_packet(self._group_items)
             self._group_ret_len = sum(11 + size for _, _, size in self._group_items)
 
+    def set_priority_read_ids(self, ids: Sequence[int]) -> None:
+        """Prioritize specific motor IDs (e.g. velocity-mode homing) for single-read cycles."""
+        with self._lock:
+            self._priority_ids = list(ids)
+
+    def _next_single_read_packet_locked(self) -> Tuple[int, List[int], int]:
+        """Select the next single-read packet round-robin (prioritizing active priority IDs)."""
+        pool = self._single_read_packets
+        if self._priority_ids:
+            priority_set = set(self._priority_ids)
+            matches = [pkt for pkt in self._single_read_packets if pkt[0] in priority_set]
+            if matches:
+                pool = matches
+        idx = self._rr_index % len(pool)
+        self._rr_index = (self._rr_index + 1) % len(self._single_read_packets)
+        return pool[idx]
+
     def _read_single_locked(self, packets: List[Tuple[int, List[int], int]]) -> Dict[int, bytes]:
         frames: Dict[int, bytes] = {}
         for dxl_id, pkt, ret_len in packets:
             raw = self._send_raw(pkt, ret_len=ret_len)
             parsed = parse_status_packets(raw)
             if dxl_id not in parsed:
-                raise RuntimeError(f"Motor {dxl_id}: missing single-read reply")
+                logging.getLogger(__name__).warning(
+                    "Motor %d: missing single-read reply (raw[:32]=%s); retrying once",
+                    dxl_id,
+                    raw[:32].hex(),
+                )
+                raw = self._send_raw(pkt, ret_len=ret_len)
+                parsed = parse_status_packets(raw)
+                if dxl_id not in parsed:
+                    raise RuntimeError(
+                        f"Motor {dxl_id}: missing single-read reply (raw[:32]={raw[:32].hex()})"
+                    )
             frames[dxl_id] = parsed[dxl_id]
         return frames
 
-    def group_read(self) -> Dict[int, bytes]:
+    def group_read(self, read_all: bool = False) -> Dict[int, bytes]:
         if not self._group_items:
             return {}
         with self._lock:
             if self.single_reads:
-                return self._read_single_locked(self._single_read_packets)
+                if read_all:
+                    return self._read_single_locked(self._single_read_packets)
+                return self._read_single_locked([self._next_single_read_packet_locked()])
             raw = self._send_raw(self._group_packet, ret_len=self._group_ret_len, allow_partial=True)
             frames = parse_status_packets(raw)
             if not frames:
@@ -460,7 +504,7 @@ class XArmDxlBus:
             return frames
 
     def group_write_and_read(self, commands: List[Tuple[int, int, int, List[int]]]) -> Dict[int, bytes]:
-        """Send BulkWrite concatenated with a read so the xArm receives reply bytes in one round-trip."""
+        """Send BulkWrite concatenated with one round-robin read in a single xArm round-trip."""
         if not commands:
             return self.group_read()
         if not self._group_items:
@@ -469,15 +513,22 @@ class XArmDxlBus:
         bw_pkt = build_bulk_write_packet(commands)
         with self._lock:
             if self.single_reads:
-                first_id, first_pkt, first_len = self._single_read_packets[0]
-                raw = self._send_raw(bw_pkt + first_pkt, ret_len=first_len)
+                pkt_id, pkt, pkt_len = self._next_single_read_packet_locked()
+                raw = self._send_raw(bw_pkt + pkt, ret_len=pkt_len)
                 parsed = parse_status_packets(raw)
-                if first_id not in parsed:
-                    raise RuntimeError(f"Motor {first_id}: missing BulkWrite+Read reply")
-                frames: Dict[int, bytes] = {first_id: parsed[first_id]}
-                if len(self._single_read_packets) > 1:
-                    frames.update(self._read_single_locked(self._single_read_packets[1:]))
-                return frames
+                if pkt_id not in parsed:
+                    logging.getLogger(__name__).warning(
+                        "Motor %d: missing BulkWrite+Read reply (raw[:32]=%s); retrying read once",
+                        pkt_id,
+                        raw[:32].hex(),
+                    )
+                    raw = self._send_raw(pkt, ret_len=pkt_len)
+                    parsed = parse_status_packets(raw)
+                    if pkt_id not in parsed:
+                        raise RuntimeError(
+                            f"Motor {pkt_id}: missing BulkWrite+Read reply (raw[:32]={raw[:32].hex()})"
+                        )
+                return {pkt_id: parsed[pkt_id]}
             raw = self._send_raw(bw_pkt + self._group_packet, ret_len=self._group_ret_len, allow_partial=True)
             frames = parse_status_packets(raw)
             if not frames:
@@ -499,9 +550,18 @@ class XArmDxlBus:
             except Exception:
                 pass
             self._executor = None
+        if self._spin_thread is not None and self._spin_thread.is_alive():
+            self._spin_thread.join(timeout=0.5)
+        self._spin_thread = None
         if self._client_node is not None:
             try:
                 self._client_node.destroy_node()
             except Exception:
                 pass
             self._client_node = None
+        if self._context is not None:
+            try:
+                self._context.try_shutdown()
+            except Exception:
+                pass
+            self._context = None
