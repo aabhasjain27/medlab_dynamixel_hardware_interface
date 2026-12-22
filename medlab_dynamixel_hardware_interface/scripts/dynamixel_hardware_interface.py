@@ -13,13 +13,16 @@ from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 
 from medlab_dynamixel_hardware_interface.utils.dxl_bus import (
+    DxlStatusError,
     SerialDxlBus,
     XArmDxlBus,
+    decode_hardware_error,
 )
 from medlab_dynamixel_hardware_interface.utils.motor_models import (
     MotorModelDatabase,
     OPERATING_MODES,
 )
+from medlab_dynamixel_hardware_interface.srv import SetMotorCurrentLimit
 from medlab_dynamixel_hardware_interface.srv import SetMotorOperatingMode
 from medlab_dynamixel_hardware_interface.srv import SetMotorTorqueEnable
 from medlab_dynamixel_hardware_interface.srv import SetMotorZero
@@ -67,6 +70,7 @@ class DynamixelHardwareInterface(Node):
         self.declare_parameter("operating_modes", ["position"])
         self.declare_parameter("zero_offsets_path", "")
         self.declare_parameter("profile_velocity_scale", 1.05)
+        self.declare_parameter("keep_torque_on_exit", False)
 
         self.transport = str(self.get_parameter("transport").value)
         self.xarm_ns = str(self.get_parameter("xarm_ns").value)
@@ -127,6 +131,9 @@ class DynamixelHardwareInterface(Node):
         )
         if self.profile_velocity_scale <= 0.0:
             raise ValueError("profile_velocity_scale must be positive")
+        self.keep_torque_on_exit = bool(
+            self.get_parameter("keep_torque_on_exit").value
+        )
         
     def setupHardware(self):
         models_dir = Path(
@@ -136,6 +143,7 @@ class DynamixelHardwareInterface(Node):
         self.database = MotorModelDatabase(models_dir)
         self.motors = []
         self._latest_feedback = {}
+        self._reported_hw_errors = {}
 
         if self.transport == "xarm_ros2":
             self.bus = XArmDxlBus(
@@ -164,7 +172,16 @@ class DynamixelHardwareInterface(Node):
                 try:
                     model_number = self.bus.ping(dxl_id)
                 except RuntimeError as exc:
-                    if "0x80" in str(exc) or "Hardware error" in str(exc):
+                    if isinstance(exc, DxlStatusError) and (exc.error_byte & 0x80):
+                        addr, detail = self._read_hw_error_detail(dxl_id)
+                        self.get_logger().warn(
+                            f"Motor {dxl_id} ({name}) has latched hardware error "
+                            f"({exc}, reg {addr}: {detail}); rebooting..."
+                        )
+                        self.bus.reboot(dxl_id)
+                        time.sleep(0.35)
+                        model_number = self.bus.ping(dxl_id)
+                    elif "0x80" in str(exc) or "Hardware error" in str(exc):
                         self.get_logger().warn(
                             f"Motor {dxl_id} ({name}) has latched hardware error ({exc}); rebooting..."
                         )
@@ -197,6 +214,13 @@ class DynamixelHardwareInterface(Node):
                 end = max(reg.address + reg.size for reg in registers)
                 group_read_items.append((dxl_id, start, end - start))
 
+                torque_reg = model.get_register("Torque Enable")
+                torque_enabled = bool(int.from_bytes(
+                    self.bus.read_bytes(dxl_id, torque_reg.address, torque_reg.size),
+                    "little",
+                    signed=False,
+                ))
+
                 self.motors.append({
                     "name": name,
                     "id": dxl_id,
@@ -207,6 +231,7 @@ class DynamixelHardwareInterface(Node):
                     "sw_limit_ma": sw_limit_ma,
                     "effort_register": effort_register,
                     "read_start": start,
+                    "torque_enabled": torque_enabled,
                 })
 
                 self.get_logger().info(
@@ -241,6 +266,9 @@ class DynamixelHardwareInterface(Node):
         self.current_state_pub = self.create_publisher(
             String, "~/current_states", 10
         )
+        self.current_joint_state_pub = self.create_publisher(
+            JointState, "~/currents_ma", 10
+        )
 
         self._bus_thread = threading.Thread(
             target=self._bus_loop,
@@ -271,6 +299,12 @@ class DynamixelHardwareInterface(Node):
             SetMotorOperatingMode,
             "~/set_motor_operating_mode",
             self.setMotorOperatingModeCallback,
+        )
+
+        self.current_limit_service = self.create_service(
+            SetMotorCurrentLimit,
+            "~/set_motor_current_limit",
+            self.setMotorCurrentLimitCallback,
         )
 
     
@@ -427,6 +461,43 @@ class DynamixelHardwareInterface(Node):
             self._pending_commands.clear()
         return self._build_dirty_write_commands(pending)
 
+    def _hw_error_register_address(self, dxl_id: int) -> int:
+        for motor in getattr(self, "motors", ()):
+            if motor["id"] == dxl_id:
+                try:
+                    return motor["model"].get_register("Hardware Error Status").address
+                except KeyError:
+                    break
+        return 70
+
+    def _read_hw_error_detail(self, dxl_id: int):
+        addr = self._hw_error_register_address(dxl_id)
+        try:
+            status_byte = self.bus.read_hardware_error(dxl_id, address=addr)
+            return addr, decode_hardware_error(status_byte)
+        except Exception as read_exc:
+            return addr, f"unreadable ({read_exc})"
+
+    def _format_bus_error(self, exc: Exception) -> str:
+        """Annotate a 0x80 Dynamixel status error with the decoded Hardware Error Status (reg 70)."""
+        if isinstance(exc, DxlStatusError) and (exc.error_byte & 0x80):
+            dxl_id = exc.dxl_id
+            cache = getattr(self, "_reported_hw_errors", None)
+            cached = cache.get(dxl_id) if cache is not None else None
+            if cached is None:
+                addr, detail = self._read_hw_error_detail(dxl_id)
+                if cache is not None and not detail.startswith("unreadable"):
+                    cache[dxl_id] = (addr, detail)
+            else:
+                addr, detail = cached
+            motor_name = next(
+                (m["name"] for m in getattr(self, "motors", ()) if m["id"] == dxl_id),
+                None,
+            )
+            name_part = f" ({motor_name})" if motor_name else ""
+            return f"{exc}{name_part} [Hardware Error Status reg {addr}: {detail}]"
+        return str(exc)
+
     def _flush_pending_writes(self):
         commands, written_raw_updates = self._pop_pending_write_commands()
         if not commands:
@@ -436,7 +507,7 @@ class DynamixelHardwareInterface(Node):
             self.bus.group_write(commands)
             self._last_written_raw.update(written_raw_updates)
         except Exception as exc:
-            self.get_logger().error(f"Position command failed: {exc}")
+            self.get_logger().error(f"Position command failed: {self._format_bus_error(exc)}")
 
     def _bus_loop(self):
         period = (1.0 / self.feedback_rate) if self.feedback_rate > 0 else 0.0
@@ -451,7 +522,7 @@ class DynamixelHardwareInterface(Node):
                 except Exception as exc:
                     if self._stop_event.is_set() or not rclpy.ok():
                         break
-                    self.get_logger().error(f"Initial feedback read failed: {exc}")
+                    self.get_logger().error(f"Initial feedback read failed: {self._format_bus_error(exc)}")
             elif can_combine:
                 commands, written_raw_updates = self._pop_pending_write_commands()
                 if commands:
@@ -462,21 +533,21 @@ class DynamixelHardwareInterface(Node):
                     except Exception as exc:
                         if self._stop_event.is_set() or not rclpy.ok():
                             break
-                        self.get_logger().error(f"Feedback/command cycle failed: {exc}")
+                        self.get_logger().error(f"Feedback/command cycle failed: {self._format_bus_error(exc)}")
                 else:
                     try:
                         self.read_feedback()
                     except Exception as exc:
                         if self._stop_event.is_set() or not rclpy.ok():
                             break
-                        self.get_logger().error(f"Feedback read failed: {exc}")
+                        self.get_logger().error(f"Feedback read failed: {self._format_bus_error(exc)}")
             else:
                 try:
                     self.read_feedback()
                 except Exception as exc:
                     if self._stop_event.is_set() or not rclpy.ok():
                         break
-                    self.get_logger().error(f"Feedback read failed: {exc}")
+                    self.get_logger().error(f"Feedback read failed: {self._format_bus_error(exc)}")
                 if self._stop_event.is_set() or not rclpy.ok():
                     break
                 self._flush_pending_writes()
@@ -536,6 +607,7 @@ class DynamixelHardwareInterface(Node):
                     reg.address,
                     [1 if request.enable else 0],
                 )
+                motor["torque_enabled"] = bool(request.enable)
                 with self._cmd_lock:
                     self._last_written_raw.pop(name, None)
                     if not request.enable:
@@ -543,7 +615,7 @@ class DynamixelHardwareInterface(Node):
                 succeeded.append(name)
 
             except Exception as exc:
-                failed.append(f"{name}: {exc}")
+                failed.append(f"{name}: {self._format_bus_error(exc)}")
 
         action = "enabled" if request.enable else "disabled"
 
@@ -598,15 +670,88 @@ class DynamixelHardwareInterface(Node):
                 with self._cmd_lock:
                     self._last_written_raw.pop(name, None)
                     self._pending_commands.pop(name, None)
+                torque_reg = motor["model"].get_register("Torque Enable")
                 if request.reenable_torque:
-                    torque_reg = motor["model"].get_register("Torque Enable")
                     self.bus.write_bytes(motor["id"], torque_reg.address, [1])
+                    motor["torque_enabled"] = True
+                else:
+                    motor["torque_enabled"] = bool(int.from_bytes(
+                        self.bus.read_bytes(motor["id"], torque_reg.address, torque_reg.size),
+                        "little",
+                        signed=False,
+                    ))
                 succeeded.append(f"{name}={applied}")
             except Exception as exc:
-                failed.append(f"{name}: {exc}")
+                failed.append(f"{name}: {self._format_bus_error(exc)}")
 
         response.success = len(failed) == 0
         response.message = f"Operating mode set: {succeeded}. Failures: {failed}"
+        if rclpy.ok():
+            if response.success:
+                self.get_logger().info(response.message)
+            else:
+                self.get_logger().error(response.message)
+        return response
+
+    def setMotorCurrentLimitCallback(self, request, response):
+        motor_map = {motor["name"]: motor for motor in self.motors}
+
+        if not request.names or len(request.names) != len(request.current_limits_ma):
+            response.success = False
+            response.message = "names and current_limits_ma must be non-empty and the same length"
+            return response
+
+        if len(request.names) != len(set(request.names)):
+            response.success = False
+            response.message = "Duplicate motor names provided"
+            return response
+
+        invalid_names = [n for n in request.names if n not in motor_map]
+        if invalid_names:
+            response.success = False
+            response.message = f"Unknown motors: {invalid_names}"
+            return response
+
+        succeeded = []
+        failed = []
+        for name, requested_ma in zip(request.names, request.current_limits_ma):
+            motor = motor_map[name]
+            model = motor["model"]
+            if not math.isfinite(requested_ma):
+                failed.append(f"{name}: non-finite current limit")
+                continue
+            if "Goal Current" not in model.registers:
+                failed.append(f"{name}: motor model has no Goal Current register")
+                continue
+            if motor["mode"] not in ("current_based_position", "current"):
+                failed.append(
+                    f"{name}: mode '{motor['mode']}' ignores Goal Current "
+                    "(requires current_based_position or current)"
+                )
+                continue
+
+            hw_limit_ma = float(motor["hw_limit_ma"])
+            if requested_ma <= 0.0:
+                target_ma = hw_limit_ma
+            else:
+                target_ma = min(float(requested_ma), hw_limit_ma)
+            raw_goal = max(1, int(round(target_ma)))
+
+            try:
+                goal_reg = model.get_register("Goal Current")
+                data = list(raw_goal.to_bytes(goal_reg.size, byteorder="little", signed=False))
+                self.bus.write_bytes(motor["id"], goal_reg.address, data)
+                motor["sw_limit_ma"] = float(raw_goal)
+                note = " (clamped to HW limit)" if requested_ma > hw_limit_ma else ""
+                succeeded.append(f"{name}={raw_goal} mA{note}")
+            except Exception as exc:
+                failed.append(f"{name}: {self._format_bus_error(exc)}")
+
+        response.success = len(failed) == 0
+        response.message = (
+            f"Current limit set: {succeeded}."
+            + (f" Failures: {failed}" if failed else "")
+        )
         if rclpy.ok():
             if response.success:
                 self.get_logger().info(response.message)
@@ -894,6 +1039,10 @@ class DynamixelHardwareInterface(Node):
             if frames is None:
                 frames = self.bus.group_read()
             self._latest_feedback.update(frames)
+            cache = getattr(self, "_reported_hw_errors", None)
+            if cache:
+                for dxl_id in frames:
+                    cache.pop(dxl_id, None)
             if len(self._latest_feedback) < len(self.motors):
                 return
 
@@ -903,6 +1052,8 @@ class DynamixelHardwareInterface(Node):
             cur_ma_list = []
             sw_limits = []
             hw_limits = []
+            torque_enabled_list = []
+            goal_current_supported_list = []
 
             for motor in self.motors:
                 if motor["id"] not in self._latest_feedback:
@@ -948,6 +1099,11 @@ class DynamixelHardwareInterface(Node):
                 cur_ma_list.append(round(current_ma, 1))
                 sw_limits.append(round(motor["sw_limit_ma"], 1))
                 hw_limits.append(round(motor["hw_limit_ma"], 1))
+                torque_enabled_list.append(bool(motor.get("torque_enabled", False)))
+                goal_current_supported_list.append(
+                    "Goal Current" in model.registers
+                    and motor["mode"] in ("current_based_position", "current")
+                )
 
             self.joint_state_pub.publish(msg)
             if cur_names:
@@ -958,13 +1114,21 @@ class DynamixelHardwareInterface(Node):
                         "current_ma": cur_ma_list,
                         "sw_limit_ma": sw_limits,
                         "hw_limit_ma": hw_limits,
+                        "torque_enabled": torque_enabled_list,
+                        "goal_current_supported": goal_current_supported_list,
                     },
                     separators=(",", ":"),
                 )
                 self.current_state_pub.publish(cur_msg)
 
+                cur_js_msg = JointState()
+                cur_js_msg.header.stamp = msg.header.stamp
+                cur_js_msg.name = list(cur_names)
+                cur_js_msg.effort = list(cur_ma_list)
+                self.current_joint_state_pub.publish(cur_js_msg)
+
         except RuntimeError as exc:
-            self.get_logger().error(f"Feedback read failed: {exc}")
+            self.get_logger().error(f"Feedback read failed: {self._format_bus_error(exc)}")
 
     def close_bus(self):
         self._stop_event.set()
@@ -976,19 +1140,25 @@ class DynamixelHardwareInterface(Node):
         # Disable torque on all connected motors (XArmDxlBus uses its own private
         # rclpy context so this still works after SIGINT shuts down the global context).
         if getattr(self, "bus", None) is not None:
-            for motor in self.motors:
-                try:
-                    reg = motor["model"].get_register("Torque Enable")
-                    self.bus.write_bytes(motor["id"], reg.address, [0])
-                    if rclpy.ok():
-                        self.get_logger().info(f"Torque disabled: {motor['name']}")
-                except Exception as exc:
-                    if rclpy.ok():
-                        self.get_logger().error(
-                            f"Failed to disable torque on {motor['name']}: {exc}"
-                        )
-                    if isinstance(exc, TimeoutError) or "not available" in str(exc):
-                        break
+            if not getattr(self, "keep_torque_on_exit", False):
+                for motor in self.motors:
+                    try:
+                        reg = motor["model"].get_register("Torque Enable")
+                        self.bus.write_bytes(motor["id"], reg.address, [0])
+                        motor["torque_enabled"] = False
+                        if rclpy.ok():
+                            self.get_logger().info(f"Torque disabled: {motor['name']}")
+                    except Exception as exc:
+                        if rclpy.ok():
+                            self.get_logger().error(
+                                f"Failed to disable torque on {motor['name']}: {exc}"
+                            )
+                        if isinstance(exc, TimeoutError) or "not available" in str(exc):
+                            break
+            elif rclpy.ok():
+                self.get_logger().info(
+                    "keep_torque_on_exit is true; leaving Dynamixel torque enabled"
+                )
             self.bus.close()
             self.bus = None
 

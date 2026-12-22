@@ -1,0 +1,5 @@
+string[] names
+float64[] current_limits_ma
+---
+bool success
+string message

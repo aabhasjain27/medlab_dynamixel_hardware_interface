@@ -5,6 +5,37 @@ import threading
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
+class DxlStatusError(RuntimeError):
+    """Raised when a Dynamixel Protocol 2.0 status packet carries a non-zero error byte."""
+
+    def __init__(self, dxl_id: int, error_byte: int):
+        self.dxl_id = int(dxl_id)
+        self.error_byte = int(error_byte)
+        super().__init__(f"Motor {self.dxl_id}: Dynamixel status error=0x{self.error_byte:02X}")
+
+
+_HW_ERROR_BITS = (
+    (0x01, "Input Voltage Error"),
+    (0x04, "Overheating Error"),
+    (0x08, "Motor Encoder Error"),
+    (0x10, "Electrical Shock Error"),
+    (0x20, "Overload Error"),
+)
+
+
+def decode_hardware_error(status_byte: int) -> str:
+    """Decode a Dynamixel Protocol 2.0 Hardware Error Status register (addr 70) byte."""
+    val = int(status_byte) & 0xFF
+    if val == 0:
+        return "None (0x00)"
+    flags = [label for bit, label in _HW_ERROR_BITS if val & bit]
+    known_mask = sum(bit for bit, _ in _HW_ERROR_BITS)
+    unknown = val & ~known_mask
+    if unknown:
+        flags.append(f"Unknown(0x{unknown:02X})")
+    return f"{', '.join(flags)} (0x{val:02X})"
+
+
 def dxl_crc16(data: Sequence[int]) -> Tuple[int, int]:
     """Compute Dynamixel Protocol 2.0 CRC-16 (poly 0x8005, init 0x0000)."""
     crc = 0
@@ -124,7 +155,7 @@ def build_bulk_write_packet(commands: Sequence[Tuple[int, int, int, Sequence[int
 
 
 
-def parse_status_packets(raw: Sequence[int]) -> Dict[int, bytes]:
+def parse_status_packets(raw: Sequence[int], allow_hw_alert: bool = False) -> Dict[int, bytes]:
     """Extract all valid CRC-checked Protocol 2.0 Status Packets from a byte buffer."""
     results: Dict[int, bytes] = {}
     i = 0
@@ -146,8 +177,9 @@ def parse_status_packets(raw: Sequence[int]) -> Dict[int, bytes]:
         if frame[7] != 0x55:
             i += total_len
             continue
-        if frame[8] != 0:
-            raise RuntimeError(f"Motor {dxl_id}: Dynamixel status error=0x{frame[8]:02X}")
+        err = frame[8]
+        if err != 0 and not (allow_hw_alert and (err & ~0x80) == 0):
+            raise DxlStatusError(dxl_id, err)
         results[dxl_id] = bytes(frame[9:-2])
         i += total_len
     return results
@@ -178,16 +210,18 @@ class SerialDxlBus:
         self.bulk_read = GroupBulkRead(self.port, self.packet)
         self.bulk_write = GroupBulkWrite(self.port, self.packet)
 
-    def _check_result(self, result: int, error: int = 0) -> None:
+    def _check_result(self, result: int, error: int = 0, dxl_id: Optional[int] = None) -> None:
         if result != 0:
             raise RuntimeError(self.packet.getTxRxResult(result))
         if error != 0:
+            if dxl_id is not None:
+                raise DxlStatusError(dxl_id, error)
             raise RuntimeError(self.packet.getRxPacketError(error))
 
     def ping(self, dxl_id: int) -> int:
         with self._lock:
             model_number, result, error = self.packet.ping(self.port, dxl_id)
-            self._check_result(result, error)
+            self._check_result(result, error, dxl_id=dxl_id)
             return int(model_number)
 
     def reboot(self, dxl_id: int) -> None:
@@ -198,13 +232,21 @@ class SerialDxlBus:
     def read_bytes(self, dxl_id: int, address: int, size: int) -> bytes:
         with self._lock:
             data, result, error = self.packet.readTxRx(self.port, dxl_id, address, size)
-            self._check_result(result, error)
+            self._check_result(result, error, dxl_id=dxl_id)
             return bytes(data)
+
+    def read_hardware_error(self, dxl_id: int, address: int = 70) -> int:
+        with self._lock:
+            data, result, error = self.packet.readTxRx(self.port, dxl_id, address, 1)
+            self._check_result(result, error & ~0x80, dxl_id=dxl_id)
+            if not data:
+                raise RuntimeError(f"Motor {dxl_id}: short read at addr {address}")
+            return int(data[0])
 
     def write_bytes(self, dxl_id: int, address: int, data: Sequence[int]) -> None:
         with self._lock:
             result, error = self.packet.writeTxRx(self.port, dxl_id, address, len(data), list(data))
-            self._check_result(result, error)
+            self._check_result(result, error, dxl_id=dxl_id)
 
     def configure_group_read(self, items: List[Tuple[int, int, int]]) -> None:
         with self._lock:
@@ -261,6 +303,7 @@ class XArmDxlBus:
     ADDR_MODEL_NUMBER = 0
     ADDR_RETURN_DELAY = 9
     ADDR_TORQUE_ENABLE = 64
+    ADDR_HARDWARE_ERROR_STATUS = 70
 
     def __init__(
         self,
@@ -350,12 +393,17 @@ class XArmDxlBus:
 
     def _spin_executor(self) -> None:
         from rclpy.executors import ExternalShutdownException
+        from rclpy._rclpy_pybind11 import RCLError
 
         try:
             if self._executor is not None:
                 self._executor.spin()
         except ExternalShutdownException:
             pass
+        except RCLError:
+            # Benign shutdown race when rcl_shutdown() invalidates the context mid-wait.
+            if self._context is not None and self._context.ok():
+                raise
 
     def _call_service(self, client, req, timeout_sec: float = 2.0):
         if self._context is None or not self._context.ok():
@@ -422,6 +470,14 @@ class XArmDxlBus:
             if dxl_id not in frames or len(frames[dxl_id]) < size:
                 raise RuntimeError(f"Motor {dxl_id}: short read at addr {address}")
             return frames[dxl_id][:size]
+
+    def read_hardware_error(self, dxl_id: int, address: int = ADDR_HARDWARE_ERROR_STATUS) -> int:
+        with self._lock:
+            raw = self._send_raw(build_read_packet(dxl_id, address, 1), ret_len=12)
+            frames = parse_status_packets(raw, allow_hw_alert=True)
+            if dxl_id not in frames or len(frames[dxl_id]) < 1:
+                raise RuntimeError(f"Motor {dxl_id}: short read at addr {address}")
+            return int(frames[dxl_id][0])
 
     def write_bytes(self, dxl_id: int, address: int, data: Sequence[int]) -> None:
         with self._lock:

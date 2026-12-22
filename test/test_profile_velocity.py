@@ -109,3 +109,110 @@ def test_close_bus_disables_torque_even_when_global_rclpy_is_down(monkeypatch):
     assert writes == [(5, 64, [0]), (4, 64, [0])]
     assert closed == [True]
     assert node.bus is None
+
+
+def test_close_bus_keeps_torque_when_requested(monkeypatch):
+    import threading
+    cls = _load_hw_interface_cls()
+    node = cls.__new__(cls)
+    models_dir = Path(__file__).resolve().parents[1] / "models"
+    model = MotorModelDatabase(models_dir).get_model(1210)
+    node.motors = [
+        {"name": "wrist_bending", "id": 5, "model": model, "mode": "current_based_position"},
+        {"name": "tip_roll", "id": 4, "model": model, "mode": "current_based_position"},
+    ]
+    node.transport = "xarm_ros2"
+    node.keep_torque_on_exit = True
+    node._stop_event = threading.Event()
+    node._wake_event = threading.Event()
+    node._bus_thread = None
+
+    writes = []
+    closed = []
+
+    class _FakeBus:
+        def write_bytes(self, dxl_id, addr, data):
+            writes.append((dxl_id, addr, list(data)))
+
+        def close(self):
+            closed.append(True)
+
+    node.bus = _FakeBus()
+    monkeypatch.setattr("rclpy.ok", lambda: False)
+    node.close_bus()
+
+    assert writes == []
+    assert closed == [True]
+    assert node.bus is None
+
+
+def test_format_bus_error_reads_and_caches_hw_error_reg_70():
+    from medlab_dynamixel_hardware_interface.utils.dxl_bus import DxlStatusError
+
+    node, _ = _make_stub_node()
+    node.motors[0]["id"] = 1
+    node.motors[0]["name"] = "rail_insertion"
+    node._reported_hw_errors = {}
+
+    reads = []
+
+    class _FakeBus:
+        def read_hardware_error(self, dxl_id, address=70):
+            reads.append((dxl_id, address))
+            return 0x20
+
+    node.bus = _FakeBus()
+    exc = DxlStatusError(1, 0x80)
+    msg1 = node._format_bus_error(exc)
+    msg2 = node._format_bus_error(exc)
+
+    assert "Overload Error (0x20)" in msg1
+    assert "rail_insertion" in msg1
+    assert msg1 == msg2
+    assert reads == [(1, 70)]
+
+
+def test_read_feedback_publishes_currents_ma_joint_state():
+    from types import SimpleNamespace
+
+    node, model = _make_stub_node()
+    # xc330_t181: Present Current (addr 126, 2B), Present Velocity (128, 4B), Present Position (132, 4B)
+    node.motors = [{
+        "name": "wrist_bending",
+        "id": 5,
+        "model": model,
+        "mode": "current_based_position",
+        "current_scale": 1.0,
+        "hw_limit_ma": 1400.0,
+        "sw_limit_ma": 1400.0,
+        "effort_register": "Present Current",
+        "read_start": 126,
+        "torque_enabled": True,
+    }]
+    node.zero_offsets = {"wrist_bending": 0.0}
+    node._latest_feedback = {}
+    node._reported_hw_errors = {}
+
+    class _FakeClock:
+        def now(self):
+            return SimpleNamespace(to_msg=lambda: SimpleNamespace(sec=1, nanosec=2))
+
+    node.get_clock = lambda: _FakeClock()
+
+    published = {"js": [], "str": [], "ma": []}
+    node.joint_state_pub = SimpleNamespace(publish=lambda m: published["js"].append(m))
+    node.current_state_pub = SimpleNamespace(publish=lambda m: published["str"].append(m))
+    node.current_joint_state_pub = SimpleNamespace(publish=lambda m: published["ma"].append(m))
+
+    # 250 mA current, 0 vel, 2048 pos
+    payload = (
+        int(250).to_bytes(2, "little", signed=True)
+        + int(0).to_bytes(4, "little", signed=True)
+        + int(2048).to_bytes(4, "little", signed=True)
+    )
+    node.read_feedback(frames={5: payload})
+
+    assert len(published["ma"]) == 1
+    ma_msg = published["ma"][0]
+    assert ma_msg.name == ["wrist_bending"]
+    assert ma_msg.effort == [250.0]
