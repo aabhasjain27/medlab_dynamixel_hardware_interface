@@ -74,16 +74,50 @@ def build_reboot_packet(dxl_id: int) -> List[int]:
 
 
 
+def stuff_protocol2_bytes(data: Sequence[int]) -> List[int]:
+    """Apply Dynamixel Protocol 2.0 byte stuffing (FF FF FD -> FF FF FD FD)."""
+    out: List[int] = []
+    for byte in data:
+        out.append(byte)
+        if len(out) >= 3 and out[-3] == 0xFF and out[-2] == 0xFF and out[-1] == 0xFD:
+            out.append(0xFD)
+    return out
+
+
+def unstuff_protocol2_bytes(data: Sequence[int]) -> bytes:
+    """Remove Dynamixel Protocol 2.0 byte stuffing (FF FF FD FD -> FF FF FD)."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        if (
+            i + 3 < n
+            and data[i] == 0xFF
+            and data[i + 1] == 0xFF
+            and data[i + 2] == 0xFD
+            and data[i + 3] == 0xFD
+        ):
+            out.extend((0xFF, 0xFF, 0xFD))
+            i += 4
+        else:
+            out.append(data[i])
+            i += 1
+    return bytes(out)
+
+
 def build_write_packet(dxl_id: int, address: int, data: Sequence[int]) -> List[int]:
     """Build a Dynamixel Protocol 2.0 Write (0x03) instruction packet."""
-    length = 1 + 2 + len(data) + 2
+    body = stuff_protocol2_bytes([
+        0x03,
+        address & 0xFF, (address >> 8) & 0xFF,
+        *data,
+    ])
+    length = len(body) + 2
     packet = [
         0xFF, 0xFF, 0xFD, 0x00,
         dxl_id,
         length & 0xFF, (length >> 8) & 0xFF,
-        0x03,
-        address & 0xFF, (address >> 8) & 0xFF,
-        *data,
+        *body,
     ]
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
@@ -141,13 +175,13 @@ def build_bulk_write_packet(commands: Sequence[Tuple[int, int, int, Sequence[int
             size & 0xFF, (size >> 8) & 0xFF,
             *data,
         ])
-    length = 1 + len(params) + 2
+    body = stuff_protocol2_bytes([0x93, *params])
+    length = len(body) + 2
     packet = [
         0xFF, 0xFF, 0xFD, 0x00,
         0xFE,
         length & 0xFF, (length >> 8) & 0xFF,
-        0x93,
-        *params,
+        *body,
     ]
     crc_l, crc_h = dxl_crc16(packet)
     packet.extend([crc_l, crc_h])
@@ -174,15 +208,32 @@ def parse_status_packets(raw: Sequence[int], allow_hw_alert: bool = False) -> Di
         if (crc_l, crc_h) != (frame[-2], frame[-1]):
             i += 1
             continue
-        if frame[7] != 0x55:
+        body = unstuff_protocol2_bytes(frame[7:-2])
+        if len(body) < 2 or body[0] != 0x55:
             i += total_len
             continue
-        err = frame[8]
+        err = body[1]
         if err != 0 and not (allow_hw_alert and (err & ~0x80) == 0):
             raise DxlStatusError(dxl_id, err)
-        results[dxl_id] = bytes(frame[9:-2])
+        results[dxl_id] = body[2:]
         i += total_len
     return results
+
+
+def _packet_span_and_unstuffed_len(data: bytes) -> Tuple[int, int]:
+    """Return (wire_end, unstuffed_total_len) for contiguous Protocol 2.0 packets at data[0:]."""
+    pos = 0
+    unstuffed = 0
+    n = len(data)
+    while pos + 11 <= n and data[pos : pos + 4] == b"\xff\xff\xfd\x00":
+        pkt_len = data[pos + 5] | (data[pos + 6] << 8)
+        total_len = 7 + pkt_len
+        if pkt_len < 4 or pos + total_len > n:
+            break
+        body_unstuffed = unstuff_protocol2_bytes(data[pos + 7 : pos + total_len - 2])
+        unstuffed += 9 + len(body_unstuffed)
+        pos += total_len
+    return pos, unstuffed
 
 
 class SerialDxlBus:
@@ -433,8 +484,10 @@ class XArmDxlBus:
         res = self._call_service(self._cli_data, req)
         data = bytes(res.ret_data)
         if any(data[ret_len:]):
-            logging.getLogger(__name__).warning(
-                "RS-485 reply longer than the expected %d bytes (extra bytes on the bus)", ret_len)
+            wire_end, unstuffed_len = _packet_span_and_unstuffed_len(data)
+            if unstuffed_len != ret_len or any(data[wire_end:]):
+                logging.getLogger(__name__).warning(
+                    "RS-485 reply longer than the expected %d bytes (extra bytes on the bus)", ret_len)
         if res.ret != 0:
             if allow_partial and res.ret == 23 and data:
                 return data

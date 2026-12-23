@@ -43,6 +43,8 @@ class DynamixelHardwareInterface(Node):
         self._cmd_lock = threading.Lock()
         self._pending_commands = {}
         self._last_written_raw = {}
+        self._last_written_pv = {}
+        self._staged_pv_updates = {}
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._last_cmd_rx_time = 0.0
@@ -336,6 +338,7 @@ class DynamixelHardwareInterface(Node):
         motor_map = {motor["name"]: motor for motor in self.motors}
         commands = []
         written_raw_updates = {}
+        self._staged_pv_updates = {}
 
         for name, target in pending.items():
             if name not in motor_map:
@@ -443,6 +446,11 @@ class DynamixelHardwareInterface(Node):
                 1,
                 min(32767, round((abs(velocity) * self.profile_velocity_scale) / pv_unit.scale)),
             )
+        if getattr(self, "_last_written_pv", None) is not None:
+            if self._last_written_pv.get(motor["name"]) == raw_pv:
+                return None
+            if getattr(self, "_staged_pv_updates", None) is not None:
+                self._staged_pv_updates[motor["name"]] = raw_pv
 
         pv_bytes = list(int(raw_pv).to_bytes(pv_reg.size, byteorder="little", signed=False))
         return (motor["id"], pv_reg.address, pv_reg.size + pos_reg.size, pv_bytes + pos_bytes)
@@ -506,7 +514,10 @@ class DynamixelHardwareInterface(Node):
         try:
             self.bus.group_write(commands)
             self._last_written_raw.update(written_raw_updates)
+            self._last_written_pv.update(self._staged_pv_updates)
+            self._staged_pv_updates.clear()
         except Exception as exc:
+            self._staged_pv_updates.clear()
             self.get_logger().error(f"Position command failed: {self._format_bus_error(exc)}")
 
     def _bus_loop(self):
@@ -529,8 +540,11 @@ class DynamixelHardwareInterface(Node):
                     try:
                         frames = self.bus.group_write_and_read(commands)
                         self._last_written_raw.update(written_raw_updates)
+                        self._last_written_pv.update(self._staged_pv_updates)
+                        self._staged_pv_updates.clear()
                         self.read_feedback(frames=frames)
                     except Exception as exc:
+                        self._staged_pv_updates.clear()
                         if self._stop_event.is_set() or not rclpy.ok():
                             break
                         self.get_logger().error(f"Feedback/command cycle failed: {self._format_bus_error(exc)}")
@@ -610,6 +624,7 @@ class DynamixelHardwareInterface(Node):
                 motor["torque_enabled"] = bool(request.enable)
                 with self._cmd_lock:
                     self._last_written_raw.pop(name, None)
+                    self._last_written_pv.pop(name, None)
                     if not request.enable:
                         self._pending_commands.pop(name, None)
                 succeeded.append(name)
@@ -669,6 +684,7 @@ class DynamixelHardwareInterface(Node):
                 self._sync_priority_reads()
                 with self._cmd_lock:
                     self._last_written_raw.pop(name, None)
+                    self._last_written_pv.pop(name, None)
                     self._pending_commands.pop(name, None)
                 torque_reg = motor["model"].get_register("Torque Enable")
                 if request.reenable_torque:
@@ -821,6 +837,7 @@ class DynamixelHardwareInterface(Node):
         with self._cmd_lock:
             self._pending_commands.clear()
             self._last_written_raw.clear()
+            self._last_written_pv.clear()
 
         response.success = True
         response.message = (
